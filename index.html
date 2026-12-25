@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ring POC</title>
+<style>
+body{font-family:system-ui,sans-serif;background:#111;color:#eee;margin:0;padding:16px;text-align:center}
+button{font-size:1.1rem;padding:12px 20px;margin:6px;border:0;border-radius:8px;background:#0a9;color:#fff}
+#hr{font-size:6rem;margin:16px 0 0}
+pre{text-align:left;white-space:pre-wrap;word-break:break-all;background:#222;padding:10px;font-size:.75rem}
+</style>
+</head>
+<body>
+<button id="connect">Connect ring</button>
+<div id="hr">--</div><div>bpm</div>
+<p>Battery: <span id="bat">--</span></p>
+<button id="copy">Copy log</button>
+<pre id="log"></pre>
+<script>
+const $ = id => document.getElementById(id);
+const log = m => $('log').textContent += new Date().toLocaleTimeString() + '  ' + m + '\n';
+const hex = v => Array.from(new Uint8Array(v.buffer, v.byteOffset, v.byteLength), b => b.toString(16).padStart(2,'0')).join(' ');
+let device;
+
+async function step(name, fn) {
+  try { await fn(); } catch (e) { log(name + ' failed: ' + e.message); }
+}
+
+async function listen(ch, onValue) {
+  ch.addEventListener('characteristicvaluechanged', e => onValue(e.target.value));
+  await ch.startNotifications();
+}
+
+async function connect() {
+  if (!navigator.bluetooth) return log('Web Bluetooth unavailable. Use Chrome on Android over https.');
+  if (device && device.gatt.connected) return log('Already connected');
+  device = await navigator.bluetooth.requestDevice({
+    filters: [{namePrefix: 'VRING'}],
+    optionalServices: ['battery_service', 'heart_rate', 0xfdda, 0xfdd7]
+  });
+  device.addEventListener('gattserverdisconnected', () => { log('Disconnected'); $('hr').textContent = '--'; });
+  const server = await device.gatt.connect();
+  log('Connected to ' + device.name);
+
+  await step('Battery', async () => {
+    const ch = await (await server.getPrimaryService('battery_service')).getCharacteristic('battery_level');
+    const show = v => $('bat').textContent = v.getUint8(0) + '%';
+    show(await ch.readValue());
+    if (ch.properties.notify) await listen(ch, show);
+  });
+
+  await step('Heart rate', async () => {
+    const ch = await (await server.getPrimaryService('heart_rate')).getCharacteristic('heart_rate_measurement');
+    await listen(ch, v => {
+      const bpm = v.getUint8(0) & 1 ? v.getUint16(1, true) : v.getUint8(1);
+      $('hr').textContent = bpm || '--';
+      log('HR raw: ' + hex(v));
+    });
+    log('Waiting for heart rate...');
+  });
+
+  for (const id of [0xfdda, 0xfdd7]) {
+    await step('Service ' + id.toString(16), async () => {
+      const chars = await (await server.getPrimaryService(id)).getCharacteristics();
+      for (const ch of chars) {
+        const short = ch.uuid.slice(4, 8);
+        const props = ['read','write','writeWithoutResponse','notify','indicate'].filter(p => ch.properties[p]);
+        log(id.toString(16) + ' / ' + short + ': ' + props.join(', '));
+        if (ch.properties.notify || ch.properties.indicate)
+          await step(short, () => listen(ch, v => log(short + ' got: ' + hex(v))));
+      }
+    });
+  }
+}
+
+$('connect').onclick = () => step('Connect', connect);
+$('copy').onclick = () => step('Copy', () => navigator.clipboard.writeText($('log').textContent));
+</script>
+</body>
+</html>
